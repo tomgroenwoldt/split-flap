@@ -12,6 +12,7 @@
 #include <WiFiUdp.h>
 #include <ezTime.h>
 #include <ArduinoOTA.h>
+#include <PubSubClient.h>
 
 
 #define BAUDRATE 115200
@@ -94,6 +95,7 @@ void setup() {
   ArduinoOTA.begin(); //allows firmware updates over WiFi
   initFS(); //initializes filesystem
   loadFSValues(); //loads initial values from filesystem
+  initMqtt(); //Home Assistant integration, connects in the loop
 
   //ezTime initialization
   waitForSync();
@@ -214,6 +216,7 @@ void setup() {
 void loop() {
   ArduinoOTA.handle(); //check for firmware updates over WiFi
   handleOffsetRequests(); //calibration offsets over WiFi
+  handleMqtt(); //Home Assistant integration
 
   events(); //ezTime library function
 

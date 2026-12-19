@@ -25,6 +25,7 @@ void showMessage(String message, int flapSpeed) {
 #endif
     ArduinoOTA.handle(); //keep updates over WiFi possible while waiting
     handleOffsetRequests(); //keep offset changes over WiFi possible while waiting
+    handleMqtt(); //keep Home Assistant connected while waiting
     delay(500);
   }
 
