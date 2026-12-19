@@ -23,6 +23,8 @@ void showMessage(String message, int flapSpeed) {
 #ifdef serial
     Serial.println("wait for display to stop");
 #endif
+    ArduinoOTA.handle(); //keep updates over WiFi possible while waiting
+    handleOffsetRequests(); //keep offset changes over WiFi possible while waiting
     delay(500);
   }
 
@@ -75,27 +77,30 @@ void writeToUnit(int address, int letter, int flapSpeed) {
 
 //checks if unit in display is currently moving
 bool isDisplayMoving() {
-  //Request all units moving state and write to array
+  //Request all units moving state and write to array.
+  //All units are polled in every pass (no early return), so every sleeping unit gets its wake up call at once.
+  //Otherwise only one unit is woken per pass and with many units the first ones fall asleep again (after 2s) before the last one is reached.
+  bool moving = false;
   for (int i = 0; i < UNITSAMOUNT; i++) {
     displayState[i] = checkIfMoving(i);
     if (displayState[i] == 1) {
 #ifdef serial
       Serial.println("A unit in the display is busy");
 #endif
-      return true;
+      moving = true;
 
       //if unit is not available through i2c
     } else if (displayState[i] == -1) {
 #ifdef serial
       Serial.println("A unit in the display is sleeping");
 #endif
-      return true;
+      moving = true;
     }
   }
 #ifdef serial
-  Serial.println("Display is standing still");
+  if (!moving) Serial.println("Display is standing still");
 #endif
-  return false;
+  return moving;
 }
 
 //checks if single unit is moving
@@ -118,4 +123,39 @@ int checkIfMoving(int address) {
     //delay(5);
   }
   return active;
+}
+
+//sends a pending offset change from the web interface and reads all offsets back if requested
+void handleOffsetRequests() {
+  if (pendingOffsetUnit != -1) {
+    int unit = pendingOffsetUnit;
+    int value = pendingOffsetValue;
+    Wire.beginTransmission(unit); //wake up call, in case the unit sleeps
+    Wire.endTransmission();
+    delay(5);
+    Wire.beginTransmission(unit);
+    Wire.write(CMD_SETOFFSET);
+    Wire.write(value & 0xFF);
+    Wire.write((value >> 8) & 0xFF);
+    Wire.endTransmission();
+    pendingOffsetUnit = -1;
+    offsetsRefreshRequested = true;
+  }
+
+  static unsigned long lastRefresh = 0;
+  if (offsetsRefreshRequested && millis() - lastRefresh > 1000) {
+    offsetsRefreshRequested = false;
+    lastRefresh = millis();
+    for (int i = 0; i < UNITSAMOUNT; i++) {
+      unitOffsets[i] = -1;
+      if (Wire.requestFrom(i, 3, 1) == 3) {
+        Wire.read(); //status byte
+        int lo = Wire.read();
+        int hi = Wire.read();
+        unitOffsets[i] = (int16_t)(lo | (hi << 8));
+      } else {
+        while (Wire.available()) Wire.read();
+      }
+    }
+  }
 }

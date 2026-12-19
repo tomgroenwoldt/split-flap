@@ -11,6 +11,7 @@
 #include <NTPClient.h>
 #include <WiFiUdp.h>
 #include <ezTime.h>
+#include <ArduinoOTA.h>
 
 
 #define BAUDRATE 115200
@@ -22,9 +23,11 @@
 #define ESPLED 1 //Blue LED on ESP01
 //#define serial //uncomment for serial debug messages, no serial messages if this whole line is a comment!
 
-// REPLACE WITH YOUR NETWORK CREDENTIALS
-const char* ssid = "SSID";
-const char* password = "12345678901234567890";
+// NETWORK CREDENTIALS: copy secrets.h.example to secrets.h and fill in your values (secrets.h is not tracked by git)
+#include "secrets.h"
+const char* ssid = WIFI_SSID;
+const char* password = WIFI_PASSWORD;
+const char* otaPassword = OTA_PASSWORD; //password for firmware updates over WiFi
 
 // Change this to your timezone, use the TZ database name
 // https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
@@ -38,6 +41,12 @@ String clockFormat = "H:i"; // Examples: H:i -> 21:19, h:ia -> 09:19PM
 
 const char letters[] = {' ', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '$', '&', '#', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ':', '.', '-', '?', '!'};
 int displayState[UNITSAMOUNT];
+//calibration offsets over WiFi: the web handlers only store the request, the i2c work is done in the loop
+#define CMD_SETOFFSET 254 //must match the unit firmware
+volatile int pendingOffsetUnit = -1; //index of unit that should get a new offset, -1 = none
+volatile int pendingOffsetValue = 0;
+volatile bool offsetsRefreshRequested = true;
+int unitOffsets[UNITSAMOUNT]; //last offsets read from the units, -1 = no answer
 String writtenLast;
 unsigned long previousMillis = 0;
 
@@ -80,6 +89,9 @@ void setup() {
   //Wire.begin(D1, D2); //For NodeMCU testing only SDA=D1 and SCL=D2
 
   initWiFi(); //initializes WiFi
+  ArduinoOTA.setHostname("SplitFlap");
+  ArduinoOTA.setPassword(otaPassword);
+  ArduinoOTA.begin(); //allows firmware updates over WiFi
   initFS(); //initializes filesystem
   loadFSValues(); //loads initial values from filesystem
 
@@ -98,6 +110,50 @@ void setup() {
     String json = getCurrentInputValues();
     request->send(200, "application/json", json);
     json = String();
+  });
+
+  //debug: last answer of every unit (0 idle, 1 moving, -1 no answer, 9 not polled)
+  server.on("/units", HTTP_GET, [](AsyncWebServerRequest * request) {
+    String s = "[";
+    for (int i = 0; i < UNITSAMOUNT; i++) {
+      s += String(displayState[i]);
+      if (i < UNITSAMOUNT - 1) s += ",";
+    }
+    s += "]";
+    request->send(200, "application/json", s);
+  });
+
+  //set calibration offset of a unit: /offset?unit=1..UNITSAMOUNT&value=steps (unit 1 is the leftmost)
+  server.on("/offset", HTTP_GET, [](AsyncWebServerRequest * request) {
+    if (!request->hasParam("unit") || !request->hasParam("value")) {
+      request->send(400, "text/plain", "usage: /offset?unit=1.." + String(UNITSAMOUNT) + "&value=0..2037");
+      return;
+    }
+    int unit = request->getParam("unit")->value().toInt();
+    int value = request->getParam("value")->value().toInt();
+    if (unit < 1 || unit > UNITSAMOUNT || value < 0 || value > 2037) {
+      request->send(400, "text/plain", "unit must be 1.." + String(UNITSAMOUNT) + ", value 0..2037");
+      return;
+    }
+    if (pendingOffsetUnit != -1) {
+      request->send(503, "text/plain", "busy, try again in a second");
+      return;
+    }
+    pendingOffsetValue = value;
+    pendingOffsetUnit = unit - 1;
+    request->send(200, "text/plain", "unit " + String(unit) + ": offset " + String(value) + " sent, the unit homes again now");
+  });
+
+  //read calibration offsets of all units (refreshed about once per second, -1 = no answer)
+  server.on("/offsets", HTTP_GET, [](AsyncWebServerRequest * request) {
+    offsetsRefreshRequested = true;
+    String s = "[";
+    for (int i = 0; i < UNITSAMOUNT; i++) {
+      s += String(unitOffsets[i]);
+      if (i < UNITSAMOUNT - 1) s += ",";
+    }
+    s += "]";
+    request->send(200, "application/json", s);
   });
 
   server.on("/", HTTP_POST, [](AsyncWebServerRequest * request) {
@@ -156,6 +212,8 @@ void setup() {
 
 
 void loop() {
+  ArduinoOTA.handle(); //check for firmware updates over WiFi
+  handleOffsetRequests(); //calibration offsets over WiFi
 
   events(); //ezTime library function
 

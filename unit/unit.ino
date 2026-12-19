@@ -4,6 +4,8 @@
 
 //#define serial // uncomment for serial debug communication
 //#define test //uncomment for Test mode. Rotates through a few character to make sure unit is working. These characters should be displayed in the correct order: " ", "Z", "A", "U", "N", "?", "0", "1", "2", "9"
+//#define magnettest //uncomment for Magnet test mode. Skips homing and advances the drum by one letter every time the hall sensor detects the magnet. Useful to test the sensor by hand before it is mounted
+#define nosleep //comment out to let the unit go to power down sleep when idle. With many units the master can't reliably wake sleeping units, they stop answering and the display hangs
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -29,7 +31,9 @@
 //constants others
 #define BAUDRATE 115200
 #define ROTATIONDIRECTION -1 //-1 for reverse direction
-#define OVERHEATINGTIMEOUT 2 //timeout in seconds to avoid overheating of stepper. After starting rotation, the counter will start. Stepper won't move again until timeout is passed
+#define MAGNETTESTSPEED 15 //start speed in magnet test mode, same as MAXSPEED of the ESP master
+#define MAGNETTESTMAXSPEED 15 //magnet test mode ramps up by 1 rpm per trigger until this speed, then starts over
+#define OVERHEATINGTIMEOUT 2//timeout in seconds to avoid overheating of stepper. After starting rotation, the counter will start. Stepper won't move again until timeout is passed
 unsigned long lastRotation = 0;
 
 //globals
@@ -48,6 +52,10 @@ int eeAddress = 0;   //EEPROM address for calibration offset
 int calOffset;       //Offset for calibration in steps, stored in EEPROM, gets read in setup
 int receivedNumber = 0;
 int i2cAddress;
+volatile bool newOffsetReceived = false; //set by i2c, new calibration offset waits to be stored
+volatile int newOffset = 0;              //calibration offset received through i2c
+
+#define CMD_SETOFFSET 254 //first i2c byte of the "set calibration offset" command (letters are 0-44), followed by offset low byte and high byte
 
 //sleep globals
 const unsigned long WAIT_TIME = 2000;    //wait time before sleep routine gets executed again in milliseconds
@@ -62,7 +70,7 @@ void setup() {
   pinMode(ADRESSSW4, INPUT_PULLUP);
 
   //hall sensor
-  pinMode(HALLPIN, INPUT);
+  pinMode(HALLPIN, INPUT_PULLUP);
 
   i2cAddress = getaddress(); //get I2C Address and save in variable
 
@@ -80,7 +88,11 @@ void setup() {
   Wire.onRequest(requestEvent); //call-funtion if master requests unit state
 
   getOffset();     //get calibration offset from EEPROM
+#ifndef magnettest
   calibrate(true); //home stepper after startup
+#else
+  randomSeed(analogRead(A0)); //floating analog pin as seed for random letters
+#endif
 
   //test calibration settings
 #ifdef test
@@ -94,7 +106,13 @@ void setup() {
 }
 
 void loop() {
+#ifdef magnettest
+  magnetTest(); //no sleep in this mode, the hall sensor has to be polled
+  return;
+#endif
+
   unsigned long currentMillis = millis();
+#ifndef nosleep
   if (currentMillis - previousMillis >= WAIT_TIME) {
     byte old_ADCSRA = ADCSRA;
     // disable ADC
@@ -118,6 +136,19 @@ void loop() {
     // turn it back on again
     Wire.begin (i2cAddress);
   }  // end of time to sleep
+#endif
+
+  //new calibration offset received through i2c: store it and home again, so it takes effect right away
+  if (newOffsetReceived) {
+    newOffsetReceived = false;
+    calOffset = newOffset;
+    EEPROM.put(eeAddress, calOffset);
+#ifdef serial
+    Serial.print("new CalOffset stored in EEPROM: ");
+    Serial.println(calOffset);
+#endif
+    calibrate(true); //drum is on blank afterwards, the check below turns it back to the received letter
+  }
 
   //check if new letter was received through i2c
   if (displayedLetter != receivedNumber)
@@ -163,14 +194,7 @@ void rotateToLetter(int toLetter) {
         stepper.setSpeed(stepperSpeed);
         //doing the rotation letterwise
         for (int i = 0; i < diffPosition; i++) {
-          float preciseStep = (float)STEPS / (float)AMOUNTFLAPS;
-          int roundedStep = (int)preciseStep;
-          missedSteps = missedSteps + ((float)preciseStep - (float)roundedStep);
-          if (missedSteps > 1) {
-            roundedStep = roundedStep + 1;
-            missedSteps--;
-          }
-          stepper.step(ROTATIONDIRECTION * roundedStep);
+          stepOneFlap();
         }
       }
       else {
@@ -182,14 +206,7 @@ void rotateToLetter(int toLetter) {
         //startMotor();
         stepper.setSpeed(stepperSpeed);
         for (int i = 0; i < posLetter; i++) {
-          float preciseStep = (float)STEPS / (float)AMOUNTFLAPS;
-          int roundedStep = (int)preciseStep;
-          missedSteps = missedSteps + (float)preciseStep - (float)roundedStep;
-          if (missedSteps > 1) {
-            roundedStep = roundedStep + 1;
-            missedSteps--;
-          }
-          stepper.step(ROTATIONDIRECTION * roundedStep);
+          stepOneFlap();
         }
       }
       //store new position
@@ -207,19 +224,76 @@ void rotateToLetter(int toLetter) {
   }
 }
 
+//step the drum forward by one flap, cummulating the fractional steps
+void stepOneFlap() {
+  float preciseStep = (float)STEPS / (float)AMOUNTFLAPS;
+  int roundedStep = (int)preciseStep;
+  missedSteps = missedSteps + ((float)preciseStep - (float)roundedStep);
+  if (missedSteps > 1) {
+    roundedStep = roundedStep + 1;
+    missedSteps--;
+  }
+  stepper.step(ROTATIONDIRECTION * roundedStep);
+}
+
+//rotate forward to a random other letter every time the magnet arrives at the hall sensor
+void magnetTest() {
+  static int lastHallValue = 1;
+  static int testSpeed = MAGNETTESTSPEED;
+  int currentHallValue = digitalRead(HALLPIN);
+  if (currentHallValue == 0 && lastHallValue == 1) { //magnet just arrived
+    int flapsToGo = random(1, AMOUNTFLAPS); //1 to AMOUNTFLAPS-1, so always a different letter
+    displayedLetter = (displayedLetter + flapsToGo) % AMOUNTFLAPS;
+#ifdef serial
+    Serial.print("magnet detected, go to letter: ");
+    Serial.print(letters[displayedLetter]);
+    Serial.print(" (");
+    Serial.print(flapsToGo);
+    Serial.print(" flaps) at ");
+    Serial.print(testSpeed);
+    Serial.println(" rpm");
+#endif
+    startMotor();
+    stepper.setSpeed(testSpeed);
+    testSpeed = (testSpeed >= MAGNETTESTMAXSPEED) ? MAGNETTESTSPEED : testSpeed + 1;
+    for (int i = 0; i < flapsToGo; i++) {
+      stepOneFlap();
+    }
+    delay(100); //important to stop rotation before shutting of the motor to avoid rotation after switching off current
+    stopMotor();
+  }
+  lastHallValue = currentHallValue;
+}
+
 void receiveLetter(int numBytes) {
-  int receiveArray[2]; //array for received bytes
+  int receiveArray[3] = {0, 0, 0}; //array for received bytes
 
   for (int i = 0; i < numBytes; i++) {
-    receiveArray[i] = Wire.read();
+    int b = Wire.read();
+    if (i < 3) receiveArray[i] = b; //ignore anything beyond the array
   }
+
+  //command: set calibration offset (handled in loop, EEPROM writes are too slow for the i2c interrupt)
+  if (receiveArray[0] == CMD_SETOFFSET) {
+    if (numBytes == 3) {
+      newOffset = receiveArray[1] | (receiveArray[2] << 8);
+      newOffsetReceived = true;
+    }
+    return;
+  }
+
+  //wake up call from the master (no data) must not change the letter
+  if (numBytes < 2) return;
+
   //Write received bytes to correct variables
   receivedNumber = receiveArray[0];
   stepperSpeed = receiveArray[1];
 }
 
 void requestEvent() {
-  Wire.write(currentlyrotating); //send unit status to master
+  //send unit status to master, followed by the calibration offset (master reads only the first byte for the status)
+  byte answer[3] = {(byte)currentlyrotating, (byte)(calOffset & 0xFF), (byte)((calOffset >> 8) & 0xFF)};
+  Wire.write(answer, 3);
   /*
     #ifdef serial
     Serial.print("Status ");
@@ -255,6 +329,12 @@ int calibrate(bool initialCalibration) {
   bool reachedMarker = false;
   stepper.setSpeed(stepperSpeed);
   int i = 0;
+  //if the magnet is still in front of the sensor (e.g. drum stands on one of the last letters),
+  //move on until it has left the sensor, so the calibration always starts at the same edge of the magnet
+  while (digitalRead(HALLPIN) == 0 && i < STEPS) {
+    stepper.step(ROTATIONDIRECTION * 1);
+    i++;
+  }
   while (!reachedMarker) {
     int currentHallValue = digitalRead(HALLPIN);
     if (currentHallValue == 1 && i == 0) { //already in zero position move out a bit and do the calibration {
